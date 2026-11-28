@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import date
 from html import escape
 from importlib.metadata import PackageNotFoundError, version
@@ -32,12 +32,17 @@ from build123d import (
     Box,
     CenterOf,
     Compound,
+    Cone,
     Cylinder,
+    Face,
     Location,
+    Plane,
     PositionMode,
+    RectangleRounded,
     Vector,
     export_step,
     export_stl,
+    loft,
 )
 
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "outputs"
@@ -247,6 +252,80 @@ class EnclosureConfig:
         return cls(**parameters)
 
 
+@dataclass(frozen=True)
+class MouldConfig:
+    """Injection-moulding inputs for the family mould (both parts in one shot).
+
+    Defaults are for polypropylene (PP): higher shrinkage than ABS, so the cavity
+    steel is scaled up and generous draft is used for easy ejection.
+    """
+
+    material: str = "PP"
+    shrinkage: float = 0.015  # PP: 1.0-2.0%, 1.5% nominal
+    outer_draft_deg: float = 1.5
+    inner_draft_deg: float = 2.0
+    core_draft_deg: float = 1.0
+    ejector_pad_diameter: float = 3.5
+    ejector_pad_height: float = 0.4
+    ejector_pad_inset: float = 8.0
+    gusset_width: float = 0.8
+    gusset_height: float = 3.0
+    gusset_length: float = 4.0
+    floor_thickness: float = 2.2  # thinner than FDM floor to avoid sink
+    lip_clearance: float = 0.2  # total; tighter than the printed fit
+    cavity_pressure_mpa: float = 30.0
+    safety_factor: float = 1.2
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.shrinkage <= 0.05:
+            raise ValueError("shrinkage must be between 0 and 0.05")
+        for name in ("outer_draft_deg", "inner_draft_deg", "core_draft_deg"):
+            value = getattr(self, name)
+            if not 0.25 <= value <= 3.0:
+                raise ValueError(f"{name} must be between 0.25 and 3 degrees")
+        if self.floor_thickness <= 0 or self.lip_clearance <= 0:
+            raise ValueError("floor_thickness and lip_clearance must be positive")
+        if min(self.gusset_width, self.gusset_height, self.gusset_length) <= 0:
+            raise ValueError("gusset dimensions must be positive")
+        if self.cavity_pressure_mpa <= 0 or self.safety_factor < 1:
+            raise ValueError("invalid clamp-force inputs")
+
+    def clamp_tonnes(self, cfg: EnclosureConfig) -> float:
+        """Family-mould clamp force in metric tonne-force (both parts together)."""
+        area_mm2 = 2 * cfg.outer_length * cfg.outer_width
+        return area_mm2 * self.cavity_pressure_mpa * self.safety_factor / 9806.65
+
+    def to_dict(self, cfg: EnclosureConfig) -> dict[str, object]:
+        area_mm2 = 2 * cfg.outer_length * cfg.outer_width
+        return {
+            "parameters": asdict(self),
+            "derived": {
+                "projected_area_family_mm2": round(area_mm2, 2),
+                "projected_area_family_in2": round(area_mm2 / 645.16, 3),
+                "clamp_force_tonne_force": round(self.clamp_tonnes(cfg), 1),
+                "recommended_press_tonnes": math.ceil(self.clamp_tonnes(cfg) / 25) * 25,
+                "cavity_length_for_shrinkage": round(cfg.outer_length * (1 + self.shrinkage), 3),
+                "cavity_width_for_shrinkage": round(cfg.outer_width * (1 + self.shrinkage), 3),
+                "parting_line_base": f"Z={cfg.base_height:g} (top rim)",
+                "parting_line_lid": f"Z={cfg.base_height:g} (plate underside)",
+                "usb_cutout": "requires horizontal side slide (side core)",
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> "MouldConfig":
+        if not isinstance(data, dict):
+            raise ValueError("mould config JSON must be an object")
+        parameters = data.get("parameters", data)
+        if not isinstance(parameters, dict):
+            raise ValueError("mould config JSON must be an object")
+        valid = {f.name for f in fields(cls)}
+        unknown = set(parameters) - valid
+        if unknown:
+            raise ValueError(f"unknown mould configuration keys: {', '.join(sorted(unknown))}")
+        return cls(**parameters)
+
+
 def _corners(x: float, y: float) -> Iterable[tuple[float, float]]:
     for sx in (-1.0, 1.0):
         for sy in (-1.0, 1.0):
@@ -424,6 +503,334 @@ def build_enclosure(cfg: EnclosureConfig):
 
 
 # ---------------------------------------------------------------------------
+# Injection-mould-ready variant (draft, smaller walls, ejection pads, PP shrink)
+# ---------------------------------------------------------------------------
+
+
+def _rounded_face(length: float, width: float, radius: float, z: float):
+    """A rounded-rectangle Face in the XY plane at height ``z``."""
+    section = RectangleRounded(length, width, radius)
+    return section.faces()[0].moved(Location((0, 0, z)))
+
+
+def _tapered_rib(
+    length_x: float,
+    length_y: float,
+    height: float,
+    draft_deg: float,
+    x: float,
+    y: float,
+    z: float,
+):
+    """A rectangular boss gusset drafted on all four sides."""
+    taper = height * math.tan(math.radians(draft_deg))
+    if length_x <= 2 * taper or length_y <= 2 * taper:
+        raise ValueError("rib is too small for the requested draft")
+    bottom = Face.make_rect(length_x, length_y).moved(Location((x, y, z)))
+    top = Face.make_rect(
+        length_x - 2 * taper, length_y - 2 * taper
+    ).moved(Location((x, y, z + height)))
+    return loft([bottom, top], ruled=True)
+
+
+def _drafted_base(cfg: EnclosureConfig, mould: MouldConfig):
+    """Base with drafted outer/inner walls, cones and underside ejector pads."""
+    outer_taper = cfg.base_height * math.tan(math.radians(mould.outer_draft_deg))
+    shell = loft(
+        [
+            _rounded_face(
+                cfg.outer_length - 2 * outer_taper,
+                cfg.outer_width - 2 * outer_taper,
+                cfg.corner_radius - outer_taper,
+                0.0,
+            ),
+            _rounded_face(cfg.outer_length, cfg.outer_width, cfg.corner_radius, cfg.base_height),
+        ],
+        ruled=True,
+    )
+
+    cavity_height = cfg.base_height + 1.0 - cfg.floor_thickness
+    inner_taper = cavity_height * math.tan(math.radians(mould.inner_draft_deg))
+    cavity = loft(
+        [
+            _rounded_face(
+                cfg.inner_length - 2 * inner_taper,
+                cfg.inner_width - 2 * inner_taper,
+                cfg.inner_corner_radius - inner_taper,
+                cfg.floor_thickness,
+            ),
+            _rounded_face(
+                cfg.inner_length,
+                cfg.inner_width,
+                cfg.inner_corner_radius,
+                cfg.base_height + 1.0,
+            ),
+        ],
+        ruled=True,
+    )
+    base = shell - cavity
+
+    # USB-C slot: tapered along the side-slide withdrawal direction (-Y).
+    port_taper = cfg.wall_thickness * math.tan(math.radians(mould.inner_draft_deg))
+    port_radius = max(0.3, cfg.usb_port_corner_radius - port_taper)
+
+    def port_face(y: float, width: float, height: float):
+        face = RectangleRounded(width, height, port_radius).faces()[0]
+        # Local X -> global X, local Y -> global Z, normal -> global -Y.
+        plane = Plane((cfg.usb_port_x_offset, y, cfg.usb_port_center_z),
+                      (1, 0, 0), (0, -1, 0))
+        return plane.from_local_coords(face)
+
+    port = loft(
+        [
+            port_face(-cfg.outer_width / 2 - 1.0, cfg.usb_port_width, cfg.usb_port_height),
+            port_face(
+                -cfg.outer_width / 2 + cfg.wall_thickness + 1.0,
+                cfg.usb_port_width - 2 * port_taper,
+                cfg.usb_port_height - 2 * port_taper,
+            ),
+        ],
+        ruled=True,
+    )
+    base = base - port
+
+    overlap = 0.01
+    boss_height = cfg.base_height - cfg.floor_thickness
+    core_taper = math.tan(math.radians(mould.core_draft_deg))
+    for x, y in _corners(cfg.boss_offset_x, cfg.boss_offset_y):
+        boss = Cone(
+            cfg.boss_radius - boss_height * core_taper,
+            cfg.boss_radius,
+            boss_height + overlap,
+            align=(Align.CENTER, Align.CENTER, Align.MIN),
+        ).moved(Location((x, y, cfg.floor_thickness - overlap)))
+        base = base + boss
+
+        tap = Cone(
+            cfg.boss_tap_diameter / 2 - boss_height * core_taper / 2,
+            cfg.boss_tap_diameter / 2,
+            boss_height + 0.2,
+            align=(Align.CENTER, Align.CENTER, Align.MIN),
+        ).moved(Location((x, y, cfg.floor_thickness - 0.1)))
+        base = base - tap
+
+    # Drafted gussets at the boss roots: stiffer moulded bosses without thick walls.
+    rib_reach = mould.gusset_length + cfg.boss_radius - overlap
+    for sx in (-1.0, 1.0):
+        for sy in (-1.0, 1.0):
+            bx, by = sx * cfg.boss_offset_x, sy * cfg.boss_offset_y
+            base = base + _tapered_rib(
+                mould.gusset_length,
+                mould.gusset_width,
+                mould.gusset_height + overlap,
+                mould.core_draft_deg,
+                bx - sx * rib_reach / 2,
+                by,
+                cfg.floor_thickness - overlap,
+            )
+            base = base + _tapered_rib(
+                mould.gusset_width,
+                mould.gusset_length,
+                mould.gusset_height + overlap,
+                mould.core_draft_deg,
+                bx,
+                by - sy * rib_reach / 2,
+                cfg.floor_thickness - overlap,
+            )
+
+    for x, y in _corners(cfg.pcb_hole_offset_x, cfg.pcb_hole_offset_y):
+        standoff = Cone(
+            cfg.standoff_diameter / 2 - cfg.standoff_height * core_taper,
+            cfg.standoff_diameter / 2,
+            cfg.standoff_height + overlap,
+            align=(Align.CENTER, Align.CENTER, Align.MIN),
+        ).moved(Location((x, y, cfg.floor_thickness - overlap)))
+        base = base + standoff
+
+        blind_floor = cfg.floor_thickness + min(0.4, cfg.standoff_height / 2)
+        blind_height = cfg.pcb_bottom_z - blind_floor + 0.1
+        tap = Cone(
+            cfg.standoff_tap_diameter / 2 - blind_height * core_taper / 2,
+            cfg.standoff_tap_diameter / 2,
+            blind_height,
+            align=(Align.CENTER, Align.CENTER, Align.MIN),
+        ).moved(Location((x, y, blind_floor)))
+        base = base - tap
+
+    # Ejector pads on the underside; the mould pushes here, not on the floor face.
+    inset_x = cfg.inner_length / 2 - mould.ejector_pad_inset
+    inset_y = cfg.inner_width / 2 - mould.ejector_pad_inset
+    positions = [
+        (x, y)
+        for x in (-inset_x, 0.0, inset_x)
+        for y in (-inset_y, 0.0, inset_y)
+        if x != 0.0 or y != 0.0
+    ]
+    for x, y in positions:
+        pad = Cylinder(
+            mould.ejector_pad_diameter / 2,
+            mould.ejector_pad_height + overlap,
+            align=(Align.CENTER, Align.CENTER, Align.MIN),
+        ).moved(Location((x, y, -mould.ejector_pad_height)))
+        base = base + pad
+
+    return base.clean()
+
+
+def _drafted_lid(cfg: EnclosureConfig, mould: MouldConfig):
+    """Lid with drafted plate/lip, tapered screw holes and ejector pads."""
+    outer_taper = cfg.lid_thickness * math.tan(math.radians(mould.outer_draft_deg))
+    plate = loft(
+        [
+            _rounded_face(cfg.outer_length, cfg.outer_width, cfg.corner_radius, cfg.base_height),
+            _rounded_face(
+                cfg.outer_length + 2 * outer_taper,
+                cfg.outer_width + 2 * outer_taper,
+                cfg.corner_radius + outer_taper,
+                cfg.base_height + cfg.lid_thickness,
+            ),
+        ],
+        ruled=True,
+    )
+
+    lip_taper = cfg.lip_height * math.tan(math.radians(mould.inner_draft_deg))
+    lip_outer_length = cfg.inner_length - cfg.lip_clearance
+    lip_outer_width = cfg.inner_width - cfg.lip_clearance
+    lip_outer_radius = cfg.inner_corner_radius - cfg.lip_clearance / 2
+    lip_outer = loft(
+        [
+            _rounded_face(
+                lip_outer_length - 2 * lip_taper,
+                lip_outer_width - 2 * lip_taper,
+                lip_outer_radius - lip_taper,
+                cfg.base_height - cfg.lip_height,
+            ),
+            _rounded_face(
+                lip_outer_length, lip_outer_width, lip_outer_radius, cfg.base_height
+            ),
+        ],
+        ruled=True,
+    )
+    lip_inner_length = lip_outer_length - 2 * cfg.lip_wall_width
+    lip_inner_width = lip_outer_width - 2 * cfg.lip_wall_width
+    lip_inner_radius = lip_outer_radius - cfg.lip_wall_width
+    opening = loft(
+        [
+            _rounded_face(
+                lip_inner_length + 2 * lip_taper,
+                lip_inner_width + 2 * lip_taper,
+                lip_inner_radius + lip_taper,
+                cfg.base_height - cfg.lip_height - 0.1,
+            ),
+            _rounded_face(
+                lip_inner_length, lip_inner_width, lip_inner_radius, cfg.base_height + 0.1
+            ),
+        ],
+        ruled=True,
+    )
+    lip = lip_outer - opening
+
+    core_taper = math.tan(math.radians(mould.core_draft_deg))
+    relief_radius = cfg.boss_radius + cfg.lip_relief_clearance
+    for x, y in _corners(cfg.boss_offset_x, cfg.boss_offset_y):
+        relief = Cone(
+            relief_radius - cfg.lip_height * core_taper,
+            relief_radius,
+            cfg.lip_height + 0.2,
+            align=(Align.CENTER, Align.CENTER, Align.MIN),
+        ).moved(Location((x, y, cfg.base_height - cfg.lip_height - 0.1)))
+        lip = lip - relief
+
+    lid = plate + lip
+    screw_radius = cfg.lid_screw_clearance_diameter / 2
+    for x, y in _corners(cfg.boss_offset_x, cfg.boss_offset_y):
+        hole = Cone(
+            screw_radius - cfg.lid_thickness * core_taper / 2,
+            screw_radius,
+            cfg.lid_thickness + 0.2,
+            align=(Align.CENTER, Align.CENTER, Align.MIN),
+        ).moved(Location((x, y, cfg.base_height - 0.1)))
+        lid = lid - hole
+
+    overlap = 0.01
+    for x in (-cfg.inner_length / 2 + mould.ejector_pad_inset,
+              cfg.inner_length / 2 - mould.ejector_pad_inset):
+        for y in (0.0,):
+            pad = Cylinder(
+                mould.ejector_pad_diameter / 2,
+                mould.ejector_pad_height + overlap,
+                align=(Align.CENTER, Align.CENTER, Align.MAX),
+            ).moved(Location((x, y, cfg.base_height + overlap)))
+            lid = lid + pad
+    for y in (-cfg.inner_width / 2 + mould.ejector_pad_inset,
+              cfg.inner_width / 2 - mould.ejector_pad_inset):
+        pad = Cylinder(
+            mould.ejector_pad_diameter / 2,
+            mould.ejector_pad_height + overlap,
+            align=(Align.CENTER, Align.CENTER, Align.MAX),
+        ).moved(Location((0.0, y, cfg.base_height + overlap)))
+        lid = lid + pad
+
+    return lid.clean()
+
+
+def build_mould_parts(cfg: EnclosureConfig, mould: MouldConfig):
+    parts = (_drafted_base(cfg, mould), _drafted_lid(cfg, mould))
+    for name, solid in zip(("mould base", "mould lid"), parts):
+        if not solid.is_valid or len(solid.solids()) != 1:
+            raise RuntimeError(f"{name} is not a single valid solid")
+    return parts
+
+
+def generate_mould_design(cfg: EnclosureConfig, mould: MouldConfig, output_dir: Path) -> None:
+    """Write the PP family-mould package into ``output_dir/mould``."""
+    target = output_dir / "mould"
+    target.mkdir(parents=True, exist_ok=True)
+    mould_cfg = replace(
+        cfg,
+        floor_thickness=mould.floor_thickness,
+        lip_clearance=mould.lip_clearance,
+    )
+    base, lid = build_mould_parts(mould_cfg, mould)
+
+    exports = {
+        "mould_ready_base.step": lambda p: export_step(base, p),
+        "mould_ready_lid.step": lambda p: export_step(lid, p),
+        # Shrink-scaled references: cavity steel for PP (part size x 1.015).
+        "mould_cavity_base.step": lambda p: export_step(
+            base.scale(1 + mould.shrinkage, about=(0, 0, 0)), p
+        ),
+        "mould_cavity_lid.step": lambda p: export_step(
+            lid.scale(1 + mould.shrinkage, about=(0, 0, 0)), p
+        ),
+    }
+    for filename, writer in exports.items():
+        if not writer(target / filename):
+            raise RuntimeError(f"export failed: {filename}")
+
+    payload = mould.to_dict(cfg)
+    payload["generator"] = {
+        "name": "enclosure_generator.py --mould-ready",
+        "build123d_version": _build123d_version(),
+        "units": "mm",
+    }
+    (target / "mould_design_config.json").write_text(
+        json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+    )
+    generate_drawing(mould_cfg, base, lid, target / "mould_design_2d.svg", mould=mould)
+
+    for filename in (*exports, "mould_design_config.json", "mould_design_2d.svg"):
+        item = target / filename
+        if not item.is_file() or item.stat().st_size == 0:
+            raise RuntimeError(f"missing or empty output: {item}")
+        print(f"  OK  {item.relative_to(output_dir.parent)} ({item.stat().st_size:,} B)")
+    print(
+        f"Family mould clamp estimate: {mould.clamp_tonnes(cfg):.1f} tf "
+        f"({mould.cavity_pressure_mpa:g} MPa PP, {mould.safety_factor:g}x allowance)"
+    )
+
+
+# ---------------------------------------------------------------------------
 # 2D manufacturing drawing
 # ---------------------------------------------------------------------------
 
@@ -569,7 +976,14 @@ def _dimension_v(doc: _Svg, x_dim, x_feature, y1, y2, label) -> None:
     doc.text(x_dim - 1.4, (y1 + y2) / 2, label, "dimtxt", "middle", -90)
 
 
-def generate_drawing(cfg: EnclosureConfig, base, lid, path: Path) -> None:
+def generate_drawing(
+    cfg: EnclosureConfig,
+    base,
+    lid,
+    path: Path,
+    *,
+    mould: MouldConfig | None = None,
+) -> None:
     """Write an A3 multi-view drawing derived from the actual exported solids."""
     assembly = Compound([base, lid])
     scale = 1.40
@@ -653,18 +1067,35 @@ def generate_drawing(cfg: EnclosureConfig, base, lid, path: Path) -> None:
 
     # Notes.
     doc.text(225, 174, "NOTES", "notetitle")
-    notes = [
-        f"1. PCB: {cfg.pcb_length:g} x {cfg.pcb_width:g} x {cfg.pcb_thickness:g} mm, "
-        f"mounting holes {cfg.pcb_mount_hole_diameter:g} mm at "
-        f"{2 * cfg.pcb_hole_offset_x:g} x {2 * cfg.pcb_hole_offset_y:g} mm centres.",
-        f"2. Lid screws: 4 x M3 through {cfg.lid_screw_clearance_diameter:g} mm "
-        f"clearance into tapped bosses.",
-        f"3. USB-C cutout centre is aligned with the PCB top surface "
-        f"(Z={cfg.pcb_top_z:g} mm).",
-        f"4. Cavity {cfg.inner_length:g} x {cfg.inner_width:g} mm; lid lip clearance "
-        f"{cfg.lip_clearance:g} mm total.",
-        "5. CAD-derived hidden-line projection; do not scale from print.",
-    ]
+    if mould is None:
+        notes = [
+            f"1. PCB: {cfg.pcb_length:g} x {cfg.pcb_width:g} x {cfg.pcb_thickness:g} mm, "
+            f"mounting holes {cfg.pcb_mount_hole_diameter:g} mm at "
+            f"{2 * cfg.pcb_hole_offset_x:g} x {2 * cfg.pcb_hole_offset_y:g} mm centres.",
+            f"2. Lid screws: 4 x M3 through {cfg.lid_screw_clearance_diameter:g} mm "
+            f"clearance into tapped bosses.",
+            f"3. USB-C cutout centre is aligned with the PCB top surface "
+            f"(Z={cfg.pcb_top_z:g} mm).",
+            f"4. Cavity {cfg.inner_length:g} x {cfg.inner_width:g} mm; lid lip clearance "
+            f"{cfg.lip_clearance:g} mm total.",
+            "5. CAD-derived hidden-line projection; do not scale from print.",
+        ]
+    else:
+        notes = [
+            f"1. {mould.material} family mould; {mould.shrinkage * 100:g}% shrinkage. "
+            f"Cavity steel {cfg.outer_length * (1 + mould.shrinkage):.2f} x "
+            f"{cfg.outer_width * (1 + mould.shrinkage):.2f} mm.",
+            f"2. Draft: outer {mould.outer_draft_deg:g} deg, inner "
+            f"{mould.inner_draft_deg:g} deg, cores {mould.core_draft_deg:g} deg; "
+            f"neutral at parting line.",
+            f"3. Ejector pads OD {mould.ejector_pad_diameter:g} x "
+            f"{mould.ejector_pad_height:g} mm high on base underside and lid inner face; "
+            f"boss roots use {mould.gusset_width:g} x {mould.gusset_height:g} mm drafted gussets.",
+            "4. USB-C slot needs a horizontal side slide; side-slide faces also drafted.",
+            f"5. Clamp estimate {mould.clamp_tonnes(cfg):.0f} tf at "
+            f"{mould.cavity_pressure_mpa:g} MPa; use >= "
+            f"{math.ceil(mould.clamp_tonnes(cfg) / 25) * 25} t press.",
+        ]
     for index, note in enumerate(notes):
         doc.text(225, 182 + index * 7, note, "note")
 
@@ -675,13 +1106,22 @@ def generate_drawing(cfg: EnclosureConfig, base, lid, path: Path) -> None:
     doc.line(tx, ty + 20, tx + tw, ty + 20, "thin")
     doc.line(tx + 48, ty, tx + 48, ty + th, "thin")
     doc.line(tx + 89, ty, tx + 89, ty + th, "thin")
-    doc.text(tx + 2, ty + 7, "PARAMETRIC PCB ENCLOSURE", "notetitle")
+    doc.text(
+        tx + 2,
+        ty + 7,
+        "MOULD-READY PCB ENCLOSURE" if mould else "PARAMETRIC PCB ENCLOSURE",
+        "notetitle",
+    )
     doc.text(tx + 2, ty + 17, f"BASE+LID  PCB {cfg.pcb_length:g}x{cfg.pcb_width:g}")
     doc.text(tx + 2, ty + 28, f"UNITS: mm   SCALE: 1:{1 / scale:g}")
-    doc.text(tx + 50, ty + 17, f"DRW: PCE-{cfg.pcb_length:g}x{cfg.pcb_width:g}")
+    doc.text(
+        tx + 50,
+        ty + 17,
+        f"DRW: {mould.material if mould else 'PCE'}-{cfg.pcb_length:g}x{cfg.pcb_width:g}",
+    )
     doc.text(tx + 50, ty + 28, f"DATE: {date.today().isoformat()}")
     doc.text(tx + 91, ty + 17, "SHEET 1/1")
-    doc.text(tx + 91, ty + 28, "REV A")
+    doc.text(tx + 91, ty + 28, "REV M1" if mould else "REV A")
 
     doc.save(path)
 
@@ -706,6 +1146,16 @@ def _parse_args() -> argparse.Namespace:
         default=DEFAULT_OUTPUT_DIR,
         help=f"output directory (default: {DEFAULT_OUTPUT_DIR})",
     )
+    parser.add_argument(
+        "--mould-ready",
+        action="store_true",
+        help="also generate the PP family-mould package in outputs/mould",
+    )
+    parser.add_argument(
+        "--mould-config",
+        type=Path,
+        help="JSON file with MouldConfig overrides (implies --mould-ready)",
+    )
     return parser.parse_args()
 
 
@@ -718,6 +1168,11 @@ def main() -> None:
     )
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    mould = (
+        MouldConfig.from_dict(json.loads(args.mould_config.read_text(encoding="utf-8")))
+        if args.mould_config
+        else MouldConfig() if args.mould_ready else None
+    )
 
     base, lid = build_enclosure(cfg)
     print(
@@ -745,8 +1200,24 @@ def main() -> None:
         "build123d_version": _build123d_version(),
         "units": "mm",
     }
-    config_payload["outputs"] = sorted([*exports, "config_used.json",
-                                        "manufacturing_drawing_2d.svg"])
+    mould_outputs = (
+        []
+        if mould is None
+        else [
+            f"mould/{name}"
+            for name in (
+                "mould_ready_base.step",
+                "mould_ready_lid.step",
+                "mould_cavity_base.step",
+                "mould_cavity_lid.step",
+                "mould_design_config.json",
+                "mould_design_2d.svg",
+            )
+        ]
+    )
+    config_payload["outputs"] = sorted(
+        [*exports, "config_used.json", "manufacturing_drawing_2d.svg", *mould_outputs]
+    )
     (output_dir / "config_used.json").write_text(
         json.dumps(config_payload, indent=2) + "\n", encoding="utf-8"
     )
@@ -767,6 +1238,10 @@ def main() -> None:
             raise RuntimeError(f"missing or empty output: {target}")
         print(f"  OK  {target.relative_to(output_dir.parent)} ({target.stat().st_size:,} B)")
     print(f"All {len(expected)} deliverables verified in {output_dir}")
+
+    if mould is not None:
+        print(f"\nGenerating {mould.material} family-mould design in {output_dir / 'mould'}")
+        generate_mould_design(cfg, mould, output_dir)
 
 
 if __name__ == "__main__":

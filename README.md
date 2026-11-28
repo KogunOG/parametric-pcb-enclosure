@@ -1,9 +1,10 @@
 # Parametric PCB Enclosure Generator
 
-A single-file, production-oriented generator for a two-part 3D-printed enclosure and
-its 2D manufacturing drawing. Geometry and drawing are both derived from one
-`EnclosureConfig`, so changing a parameter updates the STEP models, STL meshes,
-configuration snapshot, and orthographic/isometric drawing together.
+A single-file, production-oriented generator for a two-part enclosure, its 2D
+manufacturing drawing, and an optional injection-mould-ready PP family-mould package.
+Geometry and drawings are derived from one `EnclosureConfig`, so changing a parameter
+updates the STEP models, STL meshes, configuration snapshots, and orthographic/isometric
+drawings together.
 
 **Defaults:** 85 × 55 × 1.6 mm PCB, 101.8 × 71.8 mm housing, 20.5 mm assembled height.
 
@@ -17,6 +18,15 @@ configuration snapshot, and orthographic/isometric drawing together.
 | `outputs/enclosure_lid.stl` | Lid mesh for slicing (0.05 mm deflection) |
 | `outputs/config_used.json` | Every parameter, derived dimension and tool version |
 | `outputs/manufacturing_drawing_2d.svg` | A3 multi-view drawing (top/front/right/isometric) |
+
+With `--mould-ready` the following are also written to `outputs/mould/`:
+
+| File | Purpose |
+| --- | --- |
+| `mould_ready_base.step`, `mould_ready_lid.step` | Drafted, ejection-friendly part CAD |
+| `mould_cavity_base.step`, `mould_cavity_lid.step` | Same parts scaled for 1.5% PP shrinkage (cavity steel reference) |
+| `mould_design_config.json` | Mould parameters, clamp estimate and tooling notes |
+| `mould_design_2d.svg` | A3 drawing with draft, gusset, ejection and side-slide notes |
 
 The base includes a hollow cavity with filleted outer corners, four interior lid screw
 bosses, four interior PCB standoffs, and a front-wall USB-C cutout centred on the PCB
@@ -50,6 +60,8 @@ exiting. Optional arguments:
 ```bash
 python enclosure_generator.py --output-dir ./build
 python enclosure_generator.py --config my_config.json
+python enclosure_generator.py --mould-ready
+python enclosure_generator.py --mould-config my_mould.json   # implies --mould-ready
 ```
 
 A config file only needs the parameters you want to override; the rest keep their
@@ -68,6 +80,34 @@ defaults:
 
 `config_used.json` is written in exactly this format, so a previous run can be reused
 as the input for the next one.
+
+## Injection-mould-ready PP family mould
+
+Run `python enclosure_generator.py --mould-ready` to generate a second package in
+`outputs/mould/`. The standard print-oriented outputs are regenerated unchanged.
+
+The mould variant is sized for **polypropylene (PP)** with a family layout (base + lid
+in one shot). Relative to the printed design it makes these changes:
+
+- **Draft:** 1.5° on outer walls, 2° on internal walls/lip, 1° on bosses, standoffs and
+  hole cores, with the neutral plane at the `Z = 18 mm` parting line.
+- **Ejection:** eight Ø3.5 × 0.4 mm ejector pads on the base underside and four on the
+  lid inner face; core surfaces should be polished in the pull direction.
+- **Boss strength:** eight drafted gussets (0.8 × 3 × 4 mm) at the boss roots instead of
+  locally thick, sink-prone boss walls.
+- **Wall/fit:** base floor reduced to 2.2 mm; lid lip clearance tightened to 0.2 mm
+  total (0.1 mm per side) for the lower-shrink, more stable moulded parts.
+- **Shrinkage:** cavity steel is exported at 1.5% larger size
+  (103.327 × 72.877 mm for the outer envelope).
+- **USB-C side action:** the front slot is drafted along the side-slide direction and
+  requires a horizontal slide/lifter; this is the main tooling-cost driver.
+
+For the default envelope, projected area is 14,618 mm² (22.66 in²) for both parts.
+At 30 MPa cavity pressure with a 1.2 allowance, clamp force is **53.7 tonne-force**;
+the generator recommends a **75 t** press. Lower fill-pressure grades or fewer cavities
+reduce this; PC/ABS or PC would require substantially more. Override any mould input
+with a JSON file in the same `{"parameters": {...}}` shape as the enclosure config.
+See `outputs/mould/mould_design_config.json` for a complete example.
 
 ## Parametric workflow
 
@@ -121,9 +161,18 @@ Lid:  101.80 x 71.80 x 2.50 mm, volume=19516.6 mm^3
   OK  outputs/enclosure_lid.step (112,121 B)
   OK  outputs/enclosure_base.stl (482,484 B)
   OK  outputs/enclosure_lid.stl (211,084 B)
-  OK  outputs/config_used.json (1,597 B)
+  OK  outputs/config_used.json (1,808 B)
   OK  outputs/manufacturing_drawing_2d.svg (395,544 B)
 All 6 deliverables verified in .../outputs
+
+Generating PP family-mould design in .../outputs/mould
+  OK  outputs/mould/mould_ready_base.step (395,171 B)
+  OK  outputs/mould/mould_ready_lid.step (133,274 B)
+  OK  outputs/mould/mould_cavity_base.step (416,540 B)
+  OK  outputs/mould/mould_cavity_lid.step (139,538 B)
+  OK  outputs/mould/mould_design_config.json (984 B)
+  OK  outputs/mould/mould_design_2d.svg (529,036 B)
+Family mould clamp estimate: 53.7 tf (30 MPa PP, 1.2x allowance)
 ```
 
 (Exact sizes and volumes vary with parameters and library version.)
@@ -138,3 +187,7 @@ All 6 deliverables verified in .../outputs
   `usb_port_width`, `usb_port_height` and `usb_port_center_above_pcb_top` to match.
 - The hollow locating lip provides 0.2 mm clearance per side; tune `lip_clearance`
   and `lip_wall_width` for your printer.
+- For injection moulding use the `outputs/mould/` parts, not the printed STEP files:
+  they include draft, gussets, ejector pads and PP shrinkage compensation. Confirm the
+  resin grade, cavity count and actual cavity pressure with the moulder before ordering
+  steel or selecting a press.

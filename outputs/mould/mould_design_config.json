@@ -1,0 +1,35 @@
+{
+  "parameters": {
+    "material": "PP",
+    "shrinkage": 0.015,
+    "outer_draft_deg": 1.5,
+    "inner_draft_deg": 2.0,
+    "core_draft_deg": 1.0,
+    "ejector_pad_diameter": 3.5,
+    "ejector_pad_height": 0.4,
+    "ejector_pad_inset": 8.0,
+    "gusset_width": 0.8,
+    "gusset_height": 3.0,
+    "gusset_length": 4.0,
+    "floor_thickness": 2.2,
+    "lip_clearance": 0.2,
+    "cavity_pressure_mpa": 30.0,
+    "safety_factor": 1.2
+  },
+  "derived": {
+    "projected_area_family_mm2": 14618.48,
+    "projected_area_family_in2": 22.659,
+    "clamp_force_tonne_force": 53.7,
+    "recommended_press_tonnes": 75,
+    "cavity_length_for_shrinkage": 103.327,
+    "cavity_width_for_shrinkage": 72.877,
+    "parting_line_base": "Z=18 (top rim)",
+    "parting_line_lid": "Z=18 (plate underside)",
+    "usb_cutout": "requires horizontal side slide (side core)"
+  },
+  "generator": {
+    "name": "enclosure_generator.py --mould-ready",
+    "build123d_version": "0.13.0",
+    "units": "mm"
+  }
+}

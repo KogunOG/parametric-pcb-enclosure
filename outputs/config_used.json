@@ -58,6 +58,12 @@
     "enclosure_base.stl",
     "enclosure_lid.step",
     "enclosure_lid.stl",
-    "manufacturing_drawing_2d.svg"
+    "manufacturing_drawing_2d.svg",
+    "mould/mould_cavity_base.step",
+    "mould/mould_cavity_lid.step",
+    "mould/mould_design_2d.svg",
+    "mould/mould_design_config.json",
+    "mould/mould_ready_base.step",
+    "mould/mould_ready_lid.step"
   ]
 }
