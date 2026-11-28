@@ -8,6 +8,10 @@ drawings together.
 
 **Defaults:** 85 × 55 × 1.6 mm PCB, 101.8 × 71.8 mm housing, 20.5 mm assembled height.
 
+## 3D preview
+
+![3D view of the parametric PCB enclosure](docs/images/enclosure_3d.png)
+
 ## What is generated
 
 | File | Purpose |
